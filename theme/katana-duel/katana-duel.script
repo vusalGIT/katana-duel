@@ -1,0 +1,281 @@
+# Katana Duel - Plymouth script theme
+# Background artwork + two looping sprite animations (swordswoman and shadow samurai, 16 frames each,
+# played in sync) + falling petals + progress bar.
+# The bar follows Plymouth's boot-progress callback, which is an ESTIMATE based on previous boot
+# timings (not a measured percentage). Without progress (or in shutdown/reboot) a shimmer is shown.
+# Animation speed is calibrated at runtime from Plymouth's own elapsed-time value, so it does not
+# depend on the display refresh rate.
+
+# ---- tunables ---------------------------------------------------------------
+global.TARGET_FPS    = 7;      # animation frames per second after calibration
+global.FRAME_DIVISOR = 8;      # refresh callbacks per frame until calibrated (first ~1-2 s)
+global.FRAME_COUNT   = 16;
+global.HERO_X_FRAC   = 0.40;   # horizontal anchor of the swordswoman
+global.FOE_X_FRAC    = 0.63;   # horizontal anchor of the enemy
+global.BASE_Y_FRAC   = 0.845;  # ground line (feet)
+global.EFFECTS       = 1;      # falling petals (0 = off)
+global.PETALS        = 14;
+global.BAR_W_FRAC    = 0.34;
+global.BAR_Y_FRAC    = 0.915;
+
+# sprite geometry computed by tools/build_duel.py (pixels at 1080p)
+global.HERO_AX = 307;  global.HERO_AY = 514;
+global.FOE_AX  = 209;   global.FOE_AY  = 520;
+
+Window.SetBackgroundTopColor(0.012, 0.004, 0.024);
+Window.SetBackgroundBottomColor(0.012, 0.004, 0.024);
+
+global.W = Window.GetWidth();
+global.H = Window.GetHeight();
+global.UNIT = global.H / 1080;     # sprites are pre-scaled for 1080p; scaled at runtime only if needed
+
+# ---- background (cover-fit, opaque 1920x1080 source) -------------------------
+global.cover = Math.Max(global.W / 1920, global.H / 1080);
+global.bg_w  = Math.Int(1920 * global.cover) + 1;
+global.bg_h  = Math.Int(1080 * global.cover) + 1;
+global.bg_x  = Math.Int((global.W - global.bg_w) / 2);
+global.bg_y  = Math.Int((global.H - global.bg_h) / 2);
+global.bg_sprite = Sprite(Image("background.png").Scale(global.bg_w, global.bg_h));
+global.bg_sprite.SetPosition(global.bg_x, global.bg_y, 0);
+
+global.tick = 0;
+
+fun rnd(i, k) {
+    local.r = Math.Abs(Math.Sin(i * 12.9898 + k * 78.233) * 43758.5453);
+    return local.r - Math.Int(local.r);
+}
+
+fun fit(img) {
+    if (Math.Abs(global.UNIT - 1) < 0.01)
+        return img;
+    return img.Scale(Math.Max(1, Math.Int(img.GetWidth() * global.UNIT)), Math.Max(1, Math.Int(img.GetHeight() * global.UNIT)));
+}
+
+# ---- characters -------------------------------------------------------------
+global.hero = [];
+global.foe  = [];
+fun load_frames() {
+    for (local.i = 0; local.i < global.FRAME_COUNT; local.i++) {
+        if (local.i < 10)
+            local.n = "0" + local.i;
+        else
+            local.n = "" + local.i;
+        global.hero[local.i] = fit(Image("hero-" + local.n + ".png"));
+        global.foe[local.i]  = fit(Image("foe-" + local.n + ".png"));
+    }
+}
+load_frames();
+
+global.base_y = Math.Int(global.H * global.BASE_Y_FRAC);
+global.hero_x = Math.Int(global.W * global.HERO_X_FRAC);
+global.foe_x  = Math.Int(global.W * global.FOE_X_FRAC);
+
+# ground shadows (static)
+global.sh_img = Image("shadow.png");
+global.sh_w = Math.Int(360 * global.UNIT);
+global.sh_h = Math.Int(70 * global.UNIT);
+global.sh_hero = Sprite(global.sh_img.Scale(global.sh_w, global.sh_h));
+global.sh_hero.SetPosition(global.hero_x - Math.Int(global.sh_w / 2), global.base_y - Math.Int(global.sh_h / 2), 8);
+global.sh_foe = Sprite(global.sh_img.Scale(global.sh_w, global.sh_h));
+global.sh_foe.SetPosition(global.foe_x - Math.Int(global.sh_w / 2), global.base_y - Math.Int(global.sh_h / 2), 8);
+
+global.cur = 0;
+global.sub = 0;
+global.frame_div = global.FRAME_DIVISOR;
+global.hero_sprite = Sprite(global.hero[0]);
+global.hero_sprite.SetPosition(global.hero_x - Math.Int(global.HERO_AX * global.UNIT), global.base_y - Math.Int(global.HERO_AY * global.UNIT), 11);
+global.foe_sprite = Sprite(global.foe[0]);
+global.foe_sprite.SetPosition(global.foe_x - Math.Int(global.FOE_AX * global.UNIT), global.base_y - Math.Int(global.FOE_AY * global.UNIT), 10);
+global.foe_sprite.SetOpacity(0);
+
+# ---- falling petals ----------------------------------------------------------
+global.pet_x = [];  global.pet_y = [];  global.pet_v = [];  global.pet_ph = [];  global.pet_s = [];
+fun setup_petals() {
+    local.src = Image("petal.png");
+    for (local.i = 0; local.i < global.PETALS; local.i++) {
+        local.sz = Math.Int(global.H * (0.014 + 0.012 * rnd(local.i, 1)));
+        global.pet_s[local.i] = Sprite(local.src.Scale(local.sz, local.sz));
+        global.pet_x[local.i] = global.W * rnd(local.i, 2);
+        global.pet_y[local.i] = global.H * rnd(local.i, 3);
+        global.pet_v[local.i] = global.H * (0.0007 + 0.0011 * rnd(local.i, 4));
+        global.pet_ph[local.i] = 6.283 * rnd(local.i, 5);
+        global.pet_s[local.i].SetPosition(Math.Int(global.pet_x[local.i]), Math.Int(global.pet_y[local.i]), 5);
+    }
+}
+
+fun effects() {
+    for (local.i = 0; local.i < global.PETALS; local.i++) {
+        global.pet_y[local.i] = global.pet_y[local.i] + global.pet_v[local.i];
+        if (global.pet_y[local.i] > global.H) {
+            global.pet_y[local.i] = -30;
+            global.pet_x[local.i] = global.W * rnd(local.i + global.tick, 7);
+        }
+        local.x = global.pet_x[local.i] + 24 * Math.Sin(global.tick * 0.018 + global.pet_ph[local.i]);
+        global.pet_s[local.i].SetPosition(Math.Int(local.x), Math.Int(global.pet_y[local.i]), 5);
+    }
+}
+
+# ---- progress bar -----------------------------------------------------------
+global.bar_h = Math.Max(6, Math.Int(global.H / 120));
+global.bar_w = Math.Max(Math.Int(global.W * global.BAR_W_FRAC), Math.Min(320, Math.Int(global.W * 0.9)));
+global.bar_x = Math.Int((global.W - global.bar_w) / 2);
+global.bar_y = Math.Int(global.H * global.BAR_Y_FRAC);
+global.bar_b = Math.Max(1, Math.Int(global.bar_h / 8));
+
+global.outline_sprite = Sprite(Image("px-outline.png").Scale(global.bar_w + 2 * global.bar_b, global.bar_h + 2 * global.bar_b));
+global.outline_sprite.SetPosition(global.bar_x - global.bar_b, global.bar_y - global.bar_b, 20);
+global.track_sprite = Sprite(Image("px-track.png").Scale(global.bar_w, global.bar_h));
+global.track_sprite.SetPosition(global.bar_x, global.bar_y, 21);
+
+global.fill_src  = Image("bar-fill.png");
+global.seg_w     = Math.Int(global.bar_w * 0.20);
+global.seg_img   = global.fill_src.Scale(global.seg_w, global.bar_h);
+global.fill_sprite = Sprite(global.seg_img);
+global.fill_sprite.SetPosition(global.bar_x, global.bar_y, 22);
+global.fill_sprite.SetOpacity(0);
+
+global.glow_size = Math.Int(global.bar_h * 7);
+global.glow_sprite = Sprite(Image("bar-glow.png").Scale(global.glow_size, global.glow_size));
+global.glow_sprite.SetOpacity(0);
+
+global.indeterminate = 1;
+global.mode = Plymouth.GetMode();
+global.force_indeterminate = 0;
+if (global.mode == "shutdown" || global.mode == "reboot")
+    global.force_indeterminate = 1;
+global.target  = 0;
+global.shown   = 0;
+global.last_fw = -1;
+
+fun update_bar() {
+    if (global.indeterminate == 1) {
+        local.s = 0.5 + 0.5 * Math.Sin(global.tick * 0.045);
+        local.x = global.bar_x + Math.Int((global.bar_w - global.seg_w) * local.s);
+        global.fill_sprite.SetPosition(local.x, global.bar_y, 22);
+        global.fill_sprite.SetOpacity(1);
+        global.glow_sprite.SetPosition(local.x + global.seg_w - Math.Int(global.glow_size / 2),
+                                       global.bar_y + Math.Int(global.bar_h / 2) - Math.Int(global.glow_size / 2), 23);
+    } else {
+        local.d = global.target - global.shown;
+        if (local.d > 0.0005)
+            global.shown = global.shown + local.d * 0.08;
+        else
+            global.shown = global.target;
+        local.fw = Math.Max(2, Math.Int(global.bar_w * global.shown));
+        if (local.fw != global.last_fw) {
+            global.fill_sprite.SetImage(global.fill_src.Scale(local.fw, global.bar_h));
+            global.last_fw = local.fw;
+        }
+        global.fill_sprite.SetPosition(global.bar_x, global.bar_y, 22);
+        global.fill_sprite.SetOpacity(1);
+        global.glow_sprite.SetPosition(global.bar_x + local.fw - Math.Int(global.glow_size / 2),
+                                       global.bar_y + Math.Int(global.bar_h / 2) - Math.Int(global.glow_size / 2), 23);
+    }
+    global.glow_sprite.SetOpacity(0.55 + 0.35 * Math.Sin(global.tick * 0.08));
+}
+
+if (global.EFFECTS == 1)
+    setup_petals();
+
+fun refresh_callback() {
+    global.tick = global.tick + 1;
+    global.sub = global.sub + 1;
+    if (global.sub >= global.frame_div) {
+        global.sub = 0;
+        global.cur = global.cur + 1;
+        if (global.cur >= global.FRAME_COUNT)
+            global.cur = 0;
+        global.hero_sprite.SetImage(global.hero[global.cur]);
+        global.foe_sprite.SetImage(global.foe[global.cur]);
+        if (global.cur != 0)
+            global.foe_sprite.SetOpacity(1);
+    }
+    if (global.cur == 0)
+        global.foe_sprite.SetOpacity((global.sub + 1) / global.frame_div);   # enemy fades in as a new loop starts
+    if (global.EFFECTS == 1)
+        effects();
+    update_bar();
+}
+Plymouth.SetRefreshFunction(refresh_callback);
+
+# animation-speed calibration: refresh ticks per second of Plymouth's own clock
+global.cal_dur  = -1;
+global.cal_tick = 0;
+fun calibrate(duration) {
+    if (global.cal_dur < 0) {
+        global.cal_dur = duration;
+        global.cal_tick = global.tick;
+    } else {
+        if (duration - global.cal_dur >= 1.0) {
+            local.rate = (global.tick - global.cal_tick) / (duration - global.cal_dur);
+            local.d = Math.Int(local.rate / global.TARGET_FPS + 0.5);
+            global.frame_div = Math.Min(40, Math.Max(2, local.d));
+            global.cal_dur = duration;
+            global.cal_tick = global.tick;
+        }
+    }
+}
+
+fun progress_callback(duration, progress) {
+    calibrate(duration);
+    if (progress > global.target)
+        global.target = progress;
+    if (global.indeterminate == 1 && global.force_indeterminate == 0 && progress > 0.005) {
+        global.indeterminate = 0;
+        global.last_fw = -1;
+    }
+}
+Plymouth.SetBootProgressFunction(progress_callback);
+
+fun quit_callback() {
+    if (global.indeterminate == 0) {
+        global.target = 1;
+        global.shown = 1;
+    }
+}
+Plymouth.SetQuitFunction(quit_callback);
+
+# ---- password / question / message --------------------------------------------
+global.prompt_sprite = Sprite();
+global.entry_sprite  = Sprite();
+global.msg_sprite    = Sprite();
+
+fun show_text(sprite, text, y, r, g, b) {
+    local.img = Image.Text(text, r, g, b, 1);
+    sprite.SetImage(local.img);
+    sprite.SetPosition(Math.Int((global.W - local.img.GetWidth()) / 2), y, 30);
+    sprite.SetOpacity(1);
+}
+
+fun display_normal_callback() {
+    global.prompt_sprite.SetOpacity(0);
+    global.entry_sprite.SetOpacity(0);
+}
+Plymouth.SetDisplayNormalFunction(display_normal_callback);
+
+fun display_password_callback(prompt, bullets) {
+    show_text(global.prompt_sprite, prompt, Math.Int(global.H * 0.80), 0.92, 0.92, 0.96);
+    if (bullets > 0) {
+        local.s = "";
+        for (local.i = 0; local.i < bullets; local.i++)
+            local.s = local.s + "*";
+        show_text(global.entry_sprite, local.s, Math.Int(global.H * 0.84), 0.9, 0.15, 0.25);
+    } else {
+        global.entry_sprite.SetOpacity(0);
+    }
+}
+Plymouth.SetDisplayPasswordFunction(display_password_callback);
+
+fun display_question_callback(prompt, entry) {
+    show_text(global.prompt_sprite, prompt, Math.Int(global.H * 0.80), 0.92, 0.92, 0.96);
+    if (entry != "")
+        show_text(global.entry_sprite, entry, Math.Int(global.H * 0.84), 0.9, 0.15, 0.25);
+    else
+        global.entry_sprite.SetOpacity(0);
+}
+Plymouth.SetDisplayQuestionFunction(display_question_callback);
+
+fun message_callback(text) {
+    show_text(global.msg_sprite, text, Math.Int(global.H * 0.95), 0.62, 0.62, 0.68);
+}
+Plymouth.SetMessageFunction(message_callback);

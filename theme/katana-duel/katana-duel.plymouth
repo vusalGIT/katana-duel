@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Katana Duel
+Description=Moonlit castle courtyard: swordswoman vs. shadow samurai, falling petals, boot-progress bar (script theme)
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/katana-duel
+ScriptFile=/usr/share/plymouth/themes/katana-duel/katana-duel.script
